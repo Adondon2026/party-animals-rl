@@ -8,10 +8,10 @@ __pycache__/
 *.egg-info/
 
 # Local data, recordings, checkpoints & generated reports
-data/
-checkpoints/
-reports/
-colab_bundle/
+/data/
+/checkpoints/
+/reports/
+/colab_bundle/
 *.mp4
 *.pt
 *.pth
