@@ -1,0 +1,12 @@
+# Windows x64 / RTX 5060 Laptop (Blackwell). Existing project .venv uses
+# CPython 3.12 + torch 2.14.0+cu132. Keep that build when available.
+# For a fresh CPython 3.13 install, one compatible CUDA 12.8 option is:
+# python -m pip install --no-cache-dir torch==2.8.0+cu128 --index-url https://download.pytorch.org/whl/cu128
+# python -m pip install --no-cache-dir -r requirements-ml.txt
+# https://pytorch.org/get-started/previous-versions/#v280
+# https://pytorch.org/blog/pytorch-2-7/
+# torchvision is optional. The built-in ResNet-18 uses only torch.
+torch>=2.8
+numpy>=2.1
+opencv-python-headless>=4.10
+PyYAML>=6.0.2

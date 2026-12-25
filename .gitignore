@@ -1,0 +1,24 @@
+# Python & Virtual Environments
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.egg-info/
+
+# Local data, recordings, checkpoints & generated reports
+data/
+checkpoints/
+reports/
+colab_bundle/
+*.mp4
+*.pt
+*.pth
+*.bak
+
+# OS & IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

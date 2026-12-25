@@ -1,0 +1,62 @@
+# Party Animals 端到端模仿学习与强化学习默认配置 (v1.1)
+
+capture:
+  fps: 30                       # 30 FPS (33ms/帧)，捕捉跃步冲拳等快速连招节奏
+  resolution: [320, 180]        # 16:9 紧凑分辨率，兼顾画质与 C 盘空间
+  window_title_keywords:
+    - "Party Animals"
+    - "猛兽派对"
+  video_codec_preference:
+    - "h264_nvenc"
+    - "libx264"
+    - "mp4v"
+  output_dir: "data/raw"
+  hotkeys:
+    toggle_record: "f9"         # 开始 / 暂停录制
+    new_episode: "f10"          # 标记新一局开始
+    mark_highlight: "f8"        # 标记当前片段为高光 (quality_tag = 1)
+    emergency_stop: "f12"       # 实时控制阶段全局急停
+
+# 玩家真实键鼠动作空间映射 (v1.1)
+# - 键盘仅 6 键: W/A/S/D + Left Shift(疾跑) + Space(跳跃)
+# - 鼠标 3 键: 左键(轻按出拳/长按抓取)、右键(抛/跳+右键飞踢)、中键(跑动翻滚/静止头槌)
+# - 鼠标位移: 连续旋转/转圈丢人
+action_space:
+  keys:
+    - name: "move_w"
+      key: "w"
+    - name: "move_s"
+      key: "s"
+    - name: "move_a"
+      key: "a"
+    - name: "move_d"
+      key: "d"
+    - name: "sprint"
+      key: "shift"
+    - name: "jump"
+      key: "space"
+  mouse_buttons: ["left", "right", "middle"]
+  mouse_delta_clip: 120.0       # 单帧像素位移裁剪上限
+  # 鼠标位移非线性离散分桶中心（像素/帧），兼顾精细瞄准与大幅转圈甩人
+  mouse_bins: [-90.0, -50.0, -25.0, -10.0, -3.0, 0.0, 3.0, 10.0, 25.0, 50.0, 90.0]
+
+model:
+  seq_len: 10                   # 时序上下文帧数（30 FPS 下约 0.33 秒）
+  action_chunk_size: 4          # Action Chunking：一次预测未来 4 帧（~133ms）连招动作包
+  use_prev_action: true         # 将上一帧自身动作喂回模型，维持长按与连招连续性
+  backbone: "resnet18"          # 轻量视觉主干，适配 RTX 5060 8GB 及 Colab L4/A100
+  pretrained: true              # 启用 ImageNet 预训练视觉权重（离线/无网自动回退）
+  hidden_dim: 256
+  temporal_layers: 2
+  dropout: 0.1
+
+train:
+  batch_size: 16
+  lr: 3.0e-4
+  backbone_lr_scale: 0.2        # 预训练视觉主干使用较低学习率微调，防止小数据破坏视觉特征
+  weight_decay: 1.0e-4
+  epochs: 20
+  num_workers: 2
+  amp: true                     # 开启混合精度训练，省显存提速
+  highlight_weight: 2.0         # quality_tag == 1 时的样本权重
+  bad_weight: 0.0               # quality_tag == -1 时的样本权重

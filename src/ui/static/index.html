@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>爪印 · 本地 AI 训练台</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Ccircle cx='12' cy='12' r='10' fill='%23ffae73'/%3E%3Ccircle cx='12' cy='12' r='5' fill='%231b1d23'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<header><div class="wrap bar">
+  <div class="logo"><svg><use href="/icons.svg#paw"/></svg></div>
+  <strong>爪印</strong><span class="sub">本地 AI 训练台</span>
+  <span id="connection" role="status">连接中</span>
+  <button id="quit" disabled>退出训练台</button>
+</div></header>
+<main class="wrap">
+  <nav aria-label="功能面板">
+    <button data-view="record" aria-current="page"><svg><use href="/icons.svg#library"/></svg>录像库</button>
+    <button data-view="train"><svg><use href="/icons.svg#train"/></svg>模型训练</button>
+    <button data-view="inspect"><svg><use href="/icons.svg#eye"/></svg>皮肤与动作诊断</button>
+    <button data-view="play"><svg><use href="/icons.svg#game"/></svg>AI 对战</button>
+  </nav>
+  <div id="notice" role="alert" hidden></div>
+  <section id="record">
+  <article class="panel library" id="library">
+    <div class="row"><h2><svg><use href="/icons.svg#library"/></svg>录像库 <small id="total"></small></h2>
+      <button id="refresh"><svg><use href="/icons.svg#refresh"/></svg>刷新</button></div>
+    <div class="scroll"><table>
+      <thead><tr><th>录像名称</th><th>来源</th><th>帧数</th><th>时长</th><th>大小</th><th>备注</th><th>操作</th></tr></thead>
+      <tbody id="rows"></tbody>
+    </table></div>
+    <div id="empty"><svg><use href="/icons.svg#library"/></svg>暂无录像。双击 start_recorder.bat 打开录制球，完成录制后会自动显示在这里。</div>
+  </article>
+    <details id="legacyRecord"><summary>备用录制中心 · 使用浏览器启动录制</summary>
+    <div class="grid">
+      <form class="panel hero" data-kind="record">
+        <div class="art" aria-hidden="true">
+          <svg viewBox="0 0 210 148" class="tape">
+            <g transform="translate(32 33) rotate(-12 72 44)" stroke-width="2">
+              <rect x="0" y="7" width="150" height="88" rx="12" fill="#713926" stroke="#dc7442"/>
+              <rect width="150" height="88" rx="12" fill="#e4864d" stroke="#ffba80"/>
+              <rect x="9" y="9" width="132" height="53" rx="7" fill="#25242a" stroke="#ffc38a"/>
+              <path d="M26 88l6-16h86l6 16" fill="#a7512c" stroke="#ffbf83"/>
+              <g stroke="#ffc28a" stroke-width="7" fill="none" stroke-dasharray="6 3"><circle cx="35" cy="35" r="14"/><circle cx="115" cy="35" r="14"/></g>
+              <use href="/icons.svg#paw" x="59" y="19" width="32" height="32" color="#ffb074"/>
+              <path d="M47 79h56" stroke="#e98a52" stroke-width="4" stroke-dasharray="2 4"/>
+            </g>
+            <path d="M19 21h18m-9-9v18M177 114h22m-11-11v22M9 104h9m-4-5v10" stroke="#ffb67e" stroke-width="3"/>
+          </svg>
+        </div>
+        <div class="row"><h1>录制新对局</h1><span class="badge" data-state="record">待机</span></div>
+        <p>启动后切回游戏，按 <b data-key="toggle_record">F9</b> 开始采集画面和键鼠操作。</p>
+        <label for="notes">本轮备注 <small>选填</small></label>
+        <input id="notes" maxlength="200" placeholder="例如，断桥 · 奶茶色小狗">
+        <div class="buttons">
+          <button class="primary"><svg><use href="/icons.svg#record"/></svg>开始录制</button>
+          <button class="stop" type="button" disabled><svg><use href="/icons.svg#stop"/></svg>停止录制</button>
+        </div>
+      </form>
+      <aside class="panel keys">
+        <div class="row"><h2><svg><use href="/icons.svg#keys"/></svg>游戏内热键</h2><small id="captureInfo"></small></div>
+        <div><kbd data-key="toggle_record">F9</kbd><b>开始 / 暂停</b><small>每段单独保存</small></div>
+        <div><kbd data-key="new_episode">F10</kbd><b>新一局</b><small>标记对局分界</small></div>
+        <div><kbd data-key="mark_highlight">F8</kbd><b>标记高光</b><small>再按一次结束</small></div>
+      </aside>
+    </div>
+    </details>
+  </section>
+  <section id="train" hidden>
+    <div class="grid training">
+      <form class="panel" data-kind="train">
+        <div class="row"><h1>训练模型</h1><span class="badge" data-state="train">待机</span></div>
+        <fieldset><legend>训练数据</legend>
+          <label><input type="checkbox" value="raw" checked>原始录像 <small>data/raw</small></label>
+          <label><input type="checkbox" value="dagger">人工纠偏 <small>data/dagger</small></label>
+        </fieldset>
+        <div class="pair">
+          <label>轮数 Epochs<input id="epochs" type="number" min="1" max="1000" required></label>
+          <label>批次 Batch size<input id="batch" type="number" min="1" max="1024" required></label>
+        </div>
+        <label>输出模型名<input id="output" required value="bc_v1.pt" maxlength="99"></label>
+        <div class="buttons"><button class="primary">开始训练</button><button type="button" class="stop" disabled>停止训练</button></div>
+        <button type="button" id="trained" hidden></button>
+      </form>
+      <article class="panel">
+        <div class="row"><h2><svg><use href="/icons.svg#train"/></svg>训练损失 Loss</h2><div class="row"><strong id="loss">—</strong><button id="chartSize" type="button">放大曲线</button></div></div>
+        <div id="chart"><span>训练开始后，这里会显示损失曲线</span></div>
+        <div class="row"><small id="step">等待训练</small><b id="progressText">0%</b></div>
+        <progress id="progress" max="1" value="0"></progress>
+        <dl><div><dt>当前轮次</dt><dd id="epoch">—</dd></div><div><dt>显存 MB</dt><dd id="mem">—</dd></div><div><dt>按键准确率</dt><dd id="keyAcc">—</dd></div><div><dt>鼠标方向准确率</dt><dd id="mouseAcc">—</dd></div></dl>
+      </article>
+    </div>
+  </section>
+  <section id="inspect" hidden>
+    <div class="panel">
+      <h1>皮肤与动作诊断</h1>
+      <p>观察热点是否跟随你的角色。热力图反映模型关注的区域，无法单独证明它认出了皮肤。</p>
+      <form id="selectFrame">
+        <label>录像<select id="session" required></select></label>
+        <label>模型<select id="model" required></select></label>
+        <button class="primary" id="load">加载诊断</button>
+      </form>
+      <div class="pair screens">
+        <figure><figcaption>原始画面 <small id="episode"></small></figcaption><div><span>选择录像和模型后加载</span><img id="raw" alt="录像原始帧" hidden></div></figure>
+        <figure><figcaption><span id="method">Grad-CAM 热力图</span><small id="focus">集中度 —</small></figcaption><div><span>暖色表示关注度更高</span><img id="heat" alt="模型视觉热力图" hidden></div></figure>
+      </div>
+      <fieldset class="timeline" id="timeline" disabled>
+        <button id="prev" aria-label="上一帧">◀</button><button id="auto">播放</button><button id="next" aria-label="下一帧">▶</button>
+        <input id="frame" type="range" aria-label="帧位置" value="0" min="0" max="0"><output id="frameNo">0 / 0 帧</output>
+      </fieldset>
+    </div>
+    <div class="pair compare">
+      <article class="panel"><h2>实际操作</h2><div id="actual">等待加载</div></article>
+      <article class="panel"><div class="row"><h2>模型预测</h2><small id="hits"></small></div><div id="pred">等待加载</div></article>
+    </div>
+  </section>
+  <section id="play" hidden>
+    <div class="grid">
+      <form data-kind="play" class="panel">
+        <div class="row"><h1>AI 实机对战</h1><span class="badge" data-state="play">待机</span></div>
+        <p>仅限《猛兽派对》自定义房间，请先进入人机或好友房。</p>
+        <label>上场模型<select id="playModel" required></select></label>
+        <label class="check"><input type="checkbox" id="dagger">记录人工接管和模型操作，用于纠偏训练</label>
+        <div class="buttons"><button class="primary"><svg><use href="/icons.svg#play"/></svg>启动 AI 对战</button><button type="button" class="stop danger" disabled>急停停止</button></div>
+      </form>
+      <aside class="panel keys safety">
+        <h2><svg><use href="/icons.svg#shield"/></svg>安全机制</h2>
+        <div><kbd data-key="toggle_record">F9</kbd><b>人工 / AI 切换</b><small>默认人工操控</small></div>
+        <div><kbd>F12</kbd><b>全局急停</b><small>释放按键并退出</small></div>
+        <p>仅当前台窗口为《猛兽派对》时生效。切窗自动退出，游戏中请直接按 F12 急停。</p>
+      </aside>
+    </div>
+  </section>
+  <article class="panel console" id="console">
+    <div class="row"><h2><svg><use href="/icons.svg#terminal"/></svg>实时日志</h2><small id="logKind">本地终端</small></div>
+    <pre id="logs" role="log">等待启动任务…</pre>
+  </article>
+</main>
+</body></html>
