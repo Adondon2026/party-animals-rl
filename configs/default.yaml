@@ -43,8 +43,8 @@ action_space:
 model:
   seq_len: 10                   # 时序上下文帧数（30 FPS 下约 0.33 秒）
   action_chunk_size: 4          # Action Chunking：一次预测未来 4 帧（~133ms）连招动作包
-  use_prev_action: true         # 将上一帧自身动作喂回模型，维持长按与连招连续性
-  backbone: "resnet18"          # 轻量视觉主干，适配 RTX 5060 8GB 及 Colab L4/A100
+  use_prev_action: false        # 关闭上一帧动作输入，彻底杜绝模仿学习 Copycat 抄作业问题
+  backbone: "resnet18"          # 轻量视觉主干，适配 RTX 5060 8GB 及 Kaggle GPU
   pretrained: true              # 启用 ImageNet 预训练视觉权重（离线/无网自动回退）
   hidden_dim: 256
   temporal_layers: 2
@@ -55,8 +55,11 @@ train:
   lr: 3.0e-4
   backbone_lr_scale: 0.2        # 预训练视觉主干使用较低学习率微调，防止小数据破坏视觉特征
   weight_decay: 1.0e-4
-  epochs: 20
+  epochs: 15
   num_workers: 2
   amp: true                     # 开启混合精度训练，省显存提速
   highlight_weight: 2.0         # quality_tag == 1 时的样本权重
   bad_weight: 0.0               # quality_tag == -1 时的样本权重
+  auto_pos_weight: true         # 按训练集正负样本比例自动平衡稀疏按键（防攻击键全预测0）
+  pos_weight_max: 8.0           # 正样本加权上限，防止极稀缺键梯度爆炸
+  onset_weight: 3.0             # 按键起手/松开跳变帧的额外权重，逼模型学会主动起手出招

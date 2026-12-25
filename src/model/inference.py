@@ -77,14 +77,16 @@ class SlidingPredictor:
         rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
         frame = torch.from_numpy(rgb).permute(2, 0, 1).unsqueeze(0).to(self.device)
         self.history.append(self.model.encode(frame))
-        self.action_history.append(self.previous)
+        if self.model.use_prev_action:
+            self.action_history.append(self.previous)
         if len(self.history) < self.history.maxlen:
             return dict(keys=[], mouse_buttons=[], mouse_dx=0, mouse_dy=0)
         if not self.pending:
             self._plan()
         output = self.pending.popleft()
         dx, dy = self.bins[output[-2]], self.bins[output[-1]]
-        self.previous = action_feedback(output[:-2], dx, dy, self.clip)
+        if self.model.use_prev_action:
+            self.previous = action_feedback(output[:-2], dx, dy, self.clip)
         keys = [self.bindings[name] for i, name in enumerate(ACTION_KEYS) if output[i] > 0]
         buttons = [name for i, name in enumerate(MOUSE_BUTTONS) if output[len(ACTION_KEYS) + i] > 0]
         return dict(keys=keys, mouse_buttons=buttons, mouse_dx=dx, mouse_dy=dy)

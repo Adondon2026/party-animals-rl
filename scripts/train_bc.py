@@ -3,24 +3,100 @@
 import argparse
 import json
 import math
+import random
 import sys
 from contextlib import ExitStack
+from itertools import islice
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter, time
 
 import torch
-from torch.nn import functional as F
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, IterableDataset
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from src.common.schema import DEFAULT_CONFIG, iter_actions, load_config
+from src.common.schema import ACTION_DIM, DEFAULT_CONFIG, iter_actions, load_config
 from src.data import PartyAnimalsDataset, generate_synthetic_session
 from src.data.replay import ReplayPlan
 from src.model import ActionNet, amp_dtype, bc_loss
 
 
 FIELDS = ("frames", "prev_actions", "buttons", "mouse_dx", "mouse_dy", "weight")
+KEYS = ("W", "S", "A", "D", "Shift", "Space", "left", "right", "middle")
+
+
+def compute_pos_weight(dataset, max_weight, mix=None):
+    """Count unique supervised frames in the selected training mix, without opening video."""
+    if not math.isfinite(max_weight) or max_weight < 1:
+        raise ValueError("pos_weight_max must be finite and >= 1")
+    ranges = [(p, 0, None) for p in dataset.sessions] if mix is None else [
+        (c.session, c.first, c.last) for c in mix.new + mix.old
+    ]
+    positives = [0] * len(KEYS)
+    count = 0
+    for session, first, last in ranges:
+        episode = None
+        with (session / "actions.jsonl").open(encoding="utf-8") as stream:
+            for index, line in enumerate(stream):
+                if last is not None and index >= last + dataset.chunk_size:
+                    break
+                row = json.loads(line)
+                if row["episode_id"] != episode:
+                    episode, start, pending = row["episode_id"], index, []
+                # Skip context-only frames and episodes too short for one complete chunk.
+                offset = index - start - dataset.seq_len + 1
+                if offset < 0 or index < first:
+                    continue
+                if dataset.weights[row["quality_tag"]] > 0:
+                    pending.append(row["keys"] + row["mouse_buttons"])
+                if offset >= dataset.chunk_size - 1:
+                    for bits in pending:
+                        count += 1
+                        for j, bit in enumerate(bits):
+                            positives[j] += bit
+                    pending.clear()
+    return torch.tensor([min(max_weight, max(1., (count - p) / p)) if p else 1.
+                         for p in positives], dtype=torch.float32)
+
+
+def button_metrics(counts):
+    """First action of each window, unweighted. Exclude absent, never-predicted keys from macro F1."""
+    valid, predicted, actual, tp = counts.double().cpu()
+    support = predicted + actual
+    f1 = 2 * tp / support.clamp_min(1)
+    active = support[1:] > 0
+    return {
+        "activation_rates": dict(zip(KEYS, (predicted / valid.clamp_min(1)).tolist())),
+        "target_rates": dict(zip(KEYS, (actual / valid.clamp_min(1)).tolist())),
+        "non_w_macro_f1": f1[1:][active].mean().item() if active.any() else 0.,
+        "decision_frames": int(valid[0]),
+    }
+
+
+def _button_counts(logits, buttons, weights):
+    valid = (weights[:, :1] > 0).expand(-1, len(KEYS))
+    predicted = (logits[:, 0].detach() > 0) & valid
+    actual = buttons[:, 0].bool() & valid
+    return torch.stack((valid, predicted, actual, predicted & actual)).sum(1)
+
+
+@torch.inference_mode()
+def visual_snapshot(checkpoint, root, device="cuda"):
+    """Recheck final visual weights on every tenth valid decision, without action input."""
+    state = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    cfg = state["config"]
+    if cfg["model"]["use_prev_action"]:
+        raise ValueError("This check requires a vision-only checkpoint")
+    model = ActionNet(cfg, checkpoint=state).to(device).eval()
+    dataset = PartyAnimalsDataset(root, cfg)
+    selected = islice((s for s in dataset if s["weight"][0] > 0), 0, None, 10)
+    counts = torch.zeros((4, len(KEYS)), dtype=torch.long)
+    while batch := list(islice(selected, cfg["train"]["batch_size"])):
+        frames = torch.stack([s["frames"] for s in batch]).to(device)
+        logits, _ = model(frames)
+        counts += _button_counts(logits.cpu(), torch.stack([s["buttons"] for s in batch]),
+                                 torch.stack([s["weight"] for s in batch]))
+    return button_metrics(counts)
 
 
 def build_optimizer(model, settings):
@@ -54,7 +130,7 @@ def _dataset(cfg, roots):
     return dataset
 
 
-def _count_steps(dataset, batch_size, workers):
+def _count_steps(dataset, batch_size, workers, only_valid=False):
     """Count optimizer steps without decoding video. Each worker has its own last batch."""
     steps = 0
     for worker in range(max(1, workers)):
@@ -68,6 +144,8 @@ def _count_steps(dataset, batch_size, workers):
                 length += 1
                 ignored = ignored + 1 if dataset.weights[action.quality_tag] == 0 else 0
                 if length < dataset.seq_len + dataset.chunk_size - 1:
+                    continue
+                if only_valid and ignored >= dataset.chunk_size:
                     continue
                 count += 1
                 valid |= ignored < dataset.chunk_size
@@ -83,7 +161,7 @@ def _emit(stream, **event):
 
 
 @torch.no_grad()
-def _validation_loss(model, loader, device, dtype):
+def _validation_loss(model, loader, device, dtype, loss_options):
     model.eval()
     total, mass = torch.zeros((), device=device), 0.0
     for sample in loader:
@@ -92,7 +170,9 @@ def _validation_loss(model, loader, device, dtype):
             continue
         frames, previous, *targets = (sample[key].to(device) for key in FIELDS)
         with torch.autocast(device.type, dtype=dtype, enabled=dtype is not None):
-            total += bc_loss(*model(frames, previous), *targets) * weight
+            outputs = model(frames, previous if model.use_prev_action else None)
+            total += bc_loss(*outputs, *targets, prev_buttons=previous[:, -1, :len(KEYS)],
+                             **loss_options) * weight
         mass += weight
     model.train()
     return total.item() / mass if mass else None
@@ -105,12 +185,44 @@ def _resume_checkpoint(path, cfg):
     for section, fields in {
         "capture": ("fps", "resolution"),
         "action_space": ("keys", "mouse_buttons", "mouse_bins", "mouse_delta_clip"),
-        "model": ("backbone", "seq_len", "action_chunk_size", "use_prev_action", "hidden_dim", "temporal_layers"),
+        "model": ("backbone", "seq_len", "action_chunk_size", "hidden_dim", "temporal_layers"),
     }.items():
         for field in fields:
             if state["config"].get(section, {}).get(field) != cfg[section][field]:
                 raise ValueError(f"Incompatible checkpoint: {section}.{field}")
+    if state["config"]["model"]["use_prev_action"] != cfg["model"]["use_prev_action"]:
+        if cfg["model"]["use_prev_action"]:
+            raise ValueError("Incompatible checkpoint: model.use_prev_action")
+        # Legacy GRU input = [512 visual features, 11 recorded action values].
+        # Removing only those columns is equivalent to zeroing feedback at every step.
+        key = "gru.0.weight_ih_l0"
+        state["model"][key] = state["model"][key][:, :-ACTION_DIM].clone()
+        state["config"]["model"]["use_prev_action"] = False
+        print("旧权重转为纯视觉续训，已移除 GRU 动作输入列。原权重保持不变。")
     return state
+
+
+class _ShuffleWindows(IterableDataset):
+    """Break up consecutive, almost identical windows. Bound extra RGB storage per worker."""
+
+    def __init__(self, source, dataset):
+        self.source = source
+        frame_bytes = math.prod(dataset.resolution) * 3
+        self.capacity = max(1, (256 << 20) // (frame_bytes * dataset.seq_len))
+
+    def __iter__(self):
+        buffer = []
+        for sample in self.source:
+            if not sample["weight"].any():
+                continue
+            if len(buffer) < self.capacity:
+                buffer.append(sample)
+                continue
+            i = random.randrange(len(buffer))
+            yield buffer[i]
+            buffer[i] = sample
+        random.shuffle(buffer)
+        yield from buffer
 
 
 def _loader(dataset, batch_size, workers, device, persistent):
@@ -137,8 +249,14 @@ def train(cfg, root, device, output, metrics=None, val_dir=None, *,
     replay = ReplayPlan(dataset, new_sessions, replay_ratio) if new_sessions is not None else None
     batch_size = settings["batch_size"]
     workers = min(settings["num_workers"], len(replay.new if replay else dataset.sessions))
+    onset = settings.get("onset_weight", 1.)
+    if not math.isfinite(onset) or onset < 1:
+        raise ValueError("onset_weight must be finite and >= 1")
+    loss_options = {"onset_weight": onset}
+    shuffle = not cfg["model"]["use_prev_action"]
     if not replay:
-        loader = _loader(dataset, batch_size, workers, device, persistent=True)
+        stream = _ShuffleWindows(dataset, dataset) if shuffle else dataset
+        loader = _loader(stream, batch_size, workers, device, persistent=True)
     model = ActionNet(cfg, checkpoint=state).to(device).train()
     del state
     if resume:
@@ -149,7 +267,8 @@ def train(cfg, root, device, output, metrics=None, val_dir=None, *,
     backbone_lr = optimizer.param_groups[1]["lr"]
     print(f"device={device} precision={dtype or torch.float32} "
           f"parameters={sum(p.numel() for p in model.parameters()):,} "
-          f"pretrained={model.pretrained} lr={settings['lr']:g} backbone_lr={backbone_lr:g}")
+          f"pretrained={model.pretrained} lr={settings['lr']:g} backbone_lr={backbone_lr:g} "
+          f"use_prev_action={model.use_prev_action} onset_weight={onset:g}")
     output.parent.mkdir(parents=True, exist_ok=True)
     validation = None
     if val_dir:
@@ -158,21 +277,29 @@ def train(cfg, root, device, output, metrics=None, val_dir=None, *,
             raise ValueError("Validation sessions must be separate from training sessions")
         validation = DataLoader(held_out, batch_size=settings["batch_size"])
     if metrics is not None and not replay:
-        total_steps = _count_steps(dataset, batch_size, workers)
+        total_steps = _count_steps(dataset, batch_size, workers, only_valid=shuffle)
     for epoch in range(1, settings["epochs"] + 1):
+        mix = None
         if replay:
             mix = replay.epoch(torch.initial_seed() + epoch)
-            loader = _loader(mix, batch_size, workers, device, persistent=False)
+            stream = _ShuffleWindows(mix, dataset) if shuffle else mix
+            loader = _loader(stream, batch_size, workers, device, persistent=False)
             total_steps = mix.steps(batch_size, workers)
             print(f"epoch={epoch} new_windows={replay.new_count} replay_windows={replay.old_count} "
                   f"replay_share={replay.old_count / (replay.new_count + replay.old_count):.1%}",
                   flush=True)
+        if settings.get("auto_pos_weight", False) and (epoch == 1 or replay):
+            pos_weight = compute_pos_weight(dataset, settings.get("pos_weight_max", 8.), mix)
+            print("pos_weight " + " ".join(f"{k}={v:.2f}" for k, v in zip(KEYS, pos_weight.tolist())),
+                  flush=True)
+            loss_options["pos_weight"] = pos_weight.to(device)
         if device.type == "cuda":
             torch.cuda.synchronize()
             torch.cuda.reset_peak_memory_stats()
         start = perf_counter()
         total_loss = torch.zeros((), device=device)
         hits = torch.zeros(2, device=device)
+        counts = torch.zeros((4, len(KEYS)), dtype=torch.long, device=device)
         total_weight = 0.0
         steps = windows = 0
         for sample in loader:
@@ -189,8 +316,10 @@ def train(cfg, root, device, output, metrics=None, val_dir=None, *,
             frames, previous, *targets = (sample[key].to(device, non_blocking=True) for key in FIELDS)
             optimizer.zero_grad(set_to_none=True)
             with torch.autocast(device.type, dtype=dtype, enabled=dtype is not None):
-                logits, mouse = model(frames, previous)
-                loss = bc_loss(logits, mouse, *targets)
+                logits, mouse = model(frames, previous if model.use_prev_action else None)
+                loss, key_loss, mouse_loss = bc_loss(
+                    logits, mouse, *targets, prev_buttons=previous[:, -1, :len(KEYS)],
+                    return_parts=True, **loss_options)
             scaler.scale(loss).backward()
             scaler.step(optimizer)
             scaler.update()
@@ -198,17 +327,16 @@ def train(cfg, root, device, output, metrics=None, val_dir=None, *,
             total_weight += mass
             steps += 1
             windows += frames.size(0)
+            buttons, dx, dy, weights = targets
+            counts += _button_counts(logits, buttons, weights)
             if metrics is not None:
-                buttons, dx, dy, weights = targets
-                key = F.binary_cross_entropy_with_logits(logits.detach(), buttons, reduction="none")
-                key_loss = (key.mean(-1) * weights).sum() / mass
                 key_hits = ((logits.detach() > 0) == buttons).float().mean(-1)
                 axis_hits = (mouse.detach().argmax(-1) == torch.stack((dx, dy), -1)).float().mean(-1)
                 hits += (torch.stack((key_hits, axis_hits)) * weights).sum((1, 2))
-                value, key_value = torch.stack((loss.detach(), key_loss)).tolist()
+                value, key_value, mouse_value = torch.stack((loss, key_loss, mouse_loss)).detach().tolist()
                 _emit(metrics, event="step", epoch=epoch, total_epochs=settings["epochs"],
-                      step=steps, total_steps=total_steps, loss=value, key_loss=key_value,
-                      mouse_loss=value - key_value, lr=optimizer.param_groups[0]["lr"], backbone_lr=backbone_lr,
+                      step=steps, total_steps=total_steps, loss=value, key_loss=key_value, weight_sum=mass,
+                      mouse_loss=mouse_value, lr=optimizer.param_groups[0]["lr"], backbone_lr=backbone_lr,
                       gpu_mem_mb=torch.cuda.memory_allocated() / 2**20 if device.type == "cuda" else 0.0,
                       ts=time())
                 if steps == 1 or steps % 10 == 0 or steps == total_steps:
@@ -219,11 +347,16 @@ def train(cfg, root, device, output, metrics=None, val_dir=None, *,
         if not steps:
             raise ValueError("No nonzero-weight windows. Check episode lengths and quality tags.")
         mean_loss = total_loss.item() / total_weight  # Wait for the last CUDA step.
-        val_loss = _validation_loss(model, validation, device, dtype) if validation is not None else None
+        val_loss = (_validation_loss(model, validation, device, dtype, loss_options)
+                    if validation is not None else None)
         elapsed = perf_counter() - start
         print(f"epoch={epoch} steps={steps} loss={mean_loss:.6f} "
               f"ms/step={1000*elapsed/steps:.3f} windows/s={windows/elapsed:.1f} "
               f"input_frames/s={windows*dataset.seq_len/elapsed:.1f}")
+        summary = button_metrics(counts)
+        rates = " ".join(f"{key}={rate:.1%}" for key, rate in summary["activation_rates"].items())
+        print(f"训练首步激活率 ({summary['decision_frames']} 帧) {rates} "
+              f"非 W 宏 F1={summary['non_w_macro_f1']:.2%}", flush=True)
         if device.type == "cuda":
             print(f"VRAM peak={torch.cuda.max_memory_allocated()/2**20:.1f} MiB "
                   f"reserved_peak={torch.cuda.max_memory_reserved()/2**20:.1f} MiB")
@@ -240,7 +373,7 @@ def train(cfg, root, device, output, metrics=None, val_dir=None, *,
             key_acc, mouse_acc = (hits / total_weight).tolist()
             _emit(metrics, event="epoch_end", epoch=epoch, total_epochs=settings["epochs"],
                   train_loss=mean_loss, val_loss=val_loss, key_acc=key_acc, mouse_acc=mouse_acc,
-                  elapsed_sec=elapsed, checkpoint=str(output))
+                  elapsed_sec=elapsed, checkpoint=str(output), **summary)
         print(f"checkpoint={output} trained_sessions={len(trained)}")
 
 

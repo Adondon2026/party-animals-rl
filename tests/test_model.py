@@ -151,7 +151,88 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(mouse.grad[0, 2].abs().sum().item(), 0)
         self.assertGreater(mouse.grad[0, 1].abs().sum().item(), 0)
 
+    def test_auto_pos_weight_and_valid_windows(self):
+        from scripts.train_bc import _ShuffleWindows, compute_pos_weight
+
+        session = self._recording("balance", 11)
+        path = session / "actions.jsonl"
+        records = []
+        for i, a in enumerate(iter_actions(path)):
+            t = i - 2  # two context frames, twelve valid targets, one ignored, one short episode
+            keys = [1, 0, int(t < 4), 0, int(t < 2), int(t == 0)]
+            records.append(replace(a, keys=keys, mouse_buttons=[int(t < 3), 0, int(t < 6)],
+                                   episode_id=int(t == 13), quality_tag=-1 if t == 12 else int(t == 1)))
+        path.write_text("".join(a.to_json() + "\n" for a in records), encoding="utf-8")
+        ds = PartyAnimalsDataset(self.root, self.cfg)
+        with patch("cv2.VideoCapture", side_effect=AssertionError("opened video")):
+            actual = compute_pos_weight(ds, 8.)
+        torch.testing.assert_close(actual, torch.tensor([1., 1., 2., 1., 5., 8., 3., 1., 1.]))
+        stream = _ShuffleWindows(ds, ds)
+        stream.capacity = 3
+        self.assertEqual(sorted(s["frame_idx"] for s in stream), [s["frame_idx"] for s in ds])
+
+    def test_onset_and_release_scale_only_changed_buttons(self):
+        # The first target is a press relative to t-1, the second a hold, the third a release.
+        logits = torch.zeros(1, 4, 2, requires_grad=True)
+        mouse = torch.zeros(1, 4, 2, 11, requires_grad=True)
+        y = torch.tensor([[[1., 0.], [1., 0.], [0., 0.], [1., 0.]]])
+        idx = torch.zeros(1, 4, dtype=torch.long)
+        total, key, motion = bc_loss(logits, mouse, y, idx, idx, torch.tensor([[1., 1., 1., 0.]]),
+                                     pos_weight=torch.tensor([4., 1.]), onset_weight=3.,
+                                     prev_buttons=torch.zeros(1, 2), return_parts=True)
+        self.assertAlmostEqual(key.item(), np.log(2) * (12 + 4 + 3 + 3) / 6, places=5)
+        self.assertAlmostEqual(motion.item(), np.log(11), places=5)
+        total.backward()
+        torch.testing.assert_close(logits.grad[0] * 12, torch.tensor(
+            [[-12., 1.], [-4., 1.], [3., 1.], [0., 0.]]))
+
+    def test_decision_metrics_exclude_w_and_ignored_frames(self):
+        from scripts.train_bc import _button_counts, button_metrics
+
+        logits = torch.full((3, 4, 9), -1.)
+        logits[:, 1:] = 1.  # Future chunk steps must not inflate the decision count.
+        logits[0, 0, [0, 4]] = 1.
+        buttons = torch.zeros_like(logits)
+        buttons[0, 0, [0, 4]] = 1.
+        buttons[1, 0, [4, 6]] = 1.
+        counts = _button_counts(logits, buttons, torch.tensor([[1.], [2.], [0.]]))
+        summary = button_metrics(counts)
+        self.assertEqual(summary["decision_frames"], 2)
+        self.assertEqual(summary["activation_rates"]["Shift"], .5)
+        self.assertEqual(summary["target_rates"]["Shift"], 1.)
+        self.assertAlmostEqual(summary["non_w_macro_f1"], 1 / 3)
+
+    def test_visual_only_and_legacy_resume(self):
+        from scripts.train_bc import _resume_checkpoint, visual_snapshot
+
+        self.cfg["model"]["use_prev_action"] = True
+        legacy = ActionNet(self.cfg).to(DEVICE).eval()
+        path = self.root / "legacy.pt"
+        torch.save({"model": legacy.state_dict(), "config": self.cfg}, path)
+        self.cfg["model"]["use_prev_action"] = False
+        state = _resume_checkpoint(path, self.cfg)
+        visual = ActionNet(self.cfg, checkpoint=state).to(DEVICE).eval()
+        frames = torch.randint(256, (2, 3, 3, 64, 96), dtype=torch.uint8, device=DEVICE)
+        prior = torch.randn(2, 3, 11, device=DEVICE, requires_grad=True)
+        with torch.no_grad():
+            outputs = visual(frames, prior)
+            torch.testing.assert_close(outputs, visual(frames))
+            torch.testing.assert_close(outputs, legacy(frames, torch.zeros_like(prior)), atol=1e-5, rtol=1e-4)
+        sum(t.sum() for t in visual.train()(frames, prior)).backward()
+        self.assertIsNone(prior.grad)
+        self.assertIsNotNone(visual.gru[0].weight_ih_l0.grad)
+        self.assertTrue(torch.load(path, weights_only=True, map_location="cpu")["config"]["model"]["use_prev_action"])
+        torch.save(state, self.root / "visual.pt")
+        predictor = SlidingPredictor.from_checkpoint(self.root / "visual.pt", device=DEVICE)
+        for _ in range(6):
+            predictor.predict(np.zeros((64, 96, 3), np.uint8))
+        self.assertFalse(predictor.action_history)
+        self._recording("eval", 21)
+        check = visual_snapshot(self.root / "visual.pt", self.root, DEVICE)
+        self.assertEqual(check["decision_frames"], 2)
+
     def test_forward_backward(self):
+        self.cfg["model"]["use_prev_action"] = True
         net = ActionNet(self.cfg).to(DEVICE)
         frames = torch.randint(256, (2, 3, 3, 64, 96), dtype=torch.uint8, device=DEVICE)
         previous = torch.randn(2, 3, 11, device=DEVICE, requires_grad=True)
@@ -181,6 +262,7 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(mouse.shape, (1, 1, 2, 11))
 
     def test_sliding_feedback_and_chunk_execution(self):
+        self.cfg["model"]["use_prev_action"] = True
         net = ActionNet(self.cfg)
         with torch.no_grad():
             net.button_head.weight.zero_()
@@ -209,6 +291,7 @@ class ModelTests(unittest.TestCase):
 
     def test_diagnostics_cpu_and_cuda(self):
         cfg = load_config()
+        self.assertFalse(cfg["model"]["use_prev_action"])
         cfg["model"]["pretrained"] = False
         session = generate_synthetic_session(self.root, cfg, 36)
         path = session / "actions.jsonl"
@@ -251,7 +334,7 @@ class ModelTests(unittest.TestCase):
                 self.assertFalse(np.array_equal(*images))
                 self.assertEqual(diag.inspect_frame(session, 30)["gt"]["episode_id"], 1)
                 self.assertEqual(diag._context(30)[1], [30] * 10)
-                self.assertEqual(diag._context(30)[2].abs().sum().item(), 0)
+                self.assertIsNone(diag._context(30)[2])
                 for i in (35, 10, 0, 9):
                     self.assertEqual(diag.inspect_frame(session, i)["frame_idx"], i)
                     self.assertLessEqual(len(diag._cache), 2 * diag.seq_len)
@@ -275,21 +358,29 @@ class ModelTests(unittest.TestCase):
         for step, row in enumerate((first, second), start=1):
             self.assertEqual((row["event"], row["step"], row["total_steps"]), ("step", step, 2))
             self.assertEqual((row["epoch"], row["total_epochs"]), (1, 1))
-            self.assertAlmostEqual(row["loss"], row["key_loss"] + row["mouse_loss"])
+            self.assertAlmostEqual(row["loss"], row["key_loss"] + row["mouse_loss"], places=5)
             self.assertGreater(row["lr"], 0)
             self.assertGreater(row["ts"], 0)
             self.assertEqual(row["gpu_mem_mb"] > 0, DEVICE.type == "cuda")
         self.assertEqual(end["event"], "epoch_end")
+        self.assertEqual(end["decision_frames"], 4)
+        for field in ("activation_rates", "target_rates"):
+            self.assertEqual(list(end[field]), "W S A D Shift Space left right middle".split())
+            self.assertTrue(all(0 <= rate <= 1 for rate in end[field].values()))
+        self.assertTrue(0 <= end["non_w_macro_f1"] <= 1)
         self.assertGreater(end["elapsed_sec"], 0)
         self.assertEqual(end["checkpoint"], str(checkpoint))
         self.assertTrue(checkpoint.is_file())
         saved = torch.load(checkpoint, weights_only=True, map_location="cpu")
+        self.assertFalse(saved["config"]["model"]["use_prev_action"])
+        self.assertEqual(saved["model"]["gru.0.weight_ih_l0"].size(1), 512)
         self.assertEqual(saved["trained_sessions"], ["session_synth"])
         self.assertFalse(saved["pretrained"])
         self.assertIsNone(saved["normalization"])
         self.assertAlmostEqual(first["backbone_lr"], first["lr"] * 0.2)
         self.assertIsNone(end["val_loss"])
-        self.assertAlmostEqual(end["train_loss"], (first["loss"] + second["loss"]) / 2, places=5)
+        expected = np.average([first["loss"], second["loss"]], weights=[first["weight_sum"], second["weight_sum"]])
+        self.assertAlmostEqual(end["train_loss"], expected, places=5)
         for key in ("key_acc", "mouse_acc"):
             self.assertTrue(0 <= end[key] <= 1)
 
@@ -433,6 +524,86 @@ class ModelTests(unittest.TestCase):
         self.assertNotIn("--new-sessions", warm)
         self.assertNotIn("--resume", command(full=True))
 
+    def test_kaggle_staging_segmentation_and_training_modes(self):
+        path = Path(__file__).resolve().parents[1] / "notebooks/train_kaggle.ipynb"
+        nb = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual((nb["nbformat"], len(nb["cells"])), (4, 4))
+        sources = ["".join(cell["source"]) for cell in nb["cells"]]
+        cells = [compile(code, "kaggle", "exec") for code in sources]
+        for token in ("github.com/Adondon2026/party-animals-rl.git", "--depth", "main",
+                      "/kaggle/input", "/kaggle/working", "torch.cuda.is_available"):
+            self.assertIn(token, sources[0])
+        import shutil
+        inputs, work = self.root / "input", self.root / "working"
+        session = generate_synthetic_session(inputs / "private", load_config(), 32)
+        prior_output = inputs / "previous" / "data" / "raw"
+        (prior_output / session.name).mkdir(parents=True)
+        (prior_output / "kaggle-staged.txt").touch()
+        original = (session / "actions.jsonl").read_bytes()
+        ctx = dict(输入=inputs, 工作区=work, shutil=shutil, subprocess=subprocess, json=json,
+                   sys=sys, torch=torch)
+        # Non-admin Windows lacks symlink privileges. Exercise the same file identity
+        # and read-only input semantics with a hard link. Linux uses the real symlink.
+        self.assertIn(".symlink_to(", sources[1])
+        if os.name == "nt":
+            self.enterContext(patch.object(Path, "symlink_to", Path.hardlink_to))
+        exec(cells[1], ctx)
+        copy = work / "data" / "raw" / session.name
+        if os.name != "nt":
+            self.assertTrue((copy / "video.mp4").is_symlink())
+        self.assertTrue((copy / "video.mp4").samefile(session / "video.mp4"))
+        for f in ("meta.json", "actions.jsonl"):
+            self.assertFalse((copy / f).samefile(session / f))
+
+        def segment(cmd, check):
+            self.assertIn("--apply", cmd)
+            self.assertEqual(cmd[cmd.index("--session") + 1], str(copy))
+            apply_segments(copy, [Segment(0, 32, 1, "HUD")])
+
+        with patch("subprocess.run", side_effect=segment) as run:
+            exec(cells[2], ctx)
+            exec(cells[1], ctx)
+            exec(cells[2], ctx)
+            run.assert_called_once()
+        self.assertEqual((session / "actions.jsonl").read_bytes(), original)
+        self.assertNotEqual((copy / "actions.jsonl").read_bytes(), original)
+        self.assertEqual(ctx["有效录像"], [copy])
+
+        def command():
+            report = dict(activation_rates={"left": 0.25}, target_rates={"left": 0.2},
+                          decision_frames=2, non_w_macro_f1=0.4)
+            with patch("torch.cuda.mem_get_info", return_value=(15 * 2**30, 16 * 2**30)), \
+                    patch("scripts.train_bc.visual_snapshot", return_value=report), \
+                    patch("subprocess.run") as launch:
+                exec(cells[3], ctx)
+                cmd = launch.call_args.args[0]
+            output = Path(cmd[cmd.index("--output") + 1])
+            self.assertEqual(output.parent, work / "checkpoints")
+            self.assertIn("25.00%", output.with_suffix(".txt").read_text(encoding="utf-8"))
+            return cmd
+
+        full = command()
+        self.assertNotIn("--resume", full)
+        self.assertEqual(full[full.index("--epochs") + 1], "15")
+        for flag in ("--amp", "--pretrained", "--metrics-file", "cuda"):
+            self.assertIn(flag, full)
+        cfg = load_config()
+        cfg["model"].update(pretrained=False, use_prev_action=True)
+        parent = inputs / "old.pt"
+        torch.save({"model": ActionNet(cfg).state_dict(), "config": cfg}, parent)
+        inc = command()
+        self.assertEqual(inc[inc.index("--resume") + 1], str(parent))
+        self.assertEqual(inc[inc.index("--new-sessions") + 1], str(copy))
+        self.assertIn("--replay-ratio", inc)
+        os.utime(parent, (10, 10))
+        latest = work / "checkpoints" / "latest.pt"
+        cfg["model"]["use_prev_action"] = False
+        torch.save({"model": ActionNet(cfg).state_dict(), "config": cfg,
+                    "trained_sessions": [copy.name]}, latest)
+        warm = command()
+        self.assertEqual(warm[warm.index("--resume") + 1], str(latest))
+        self.assertNotIn("--new-sessions", warm)
+
     def test_pretrained_strict_hub_and_offline_fallback(self):
         state = ResNet18().state_dict()
         state.update({"fc.weight": torch.empty(1), "fc.bias": torch.empty(1)})
@@ -488,6 +659,7 @@ class ModelTests(unittest.TestCase):
         np.testing.assert_allclose(actual, expected_logits[0, 0].sigmoid().numpy(), atol=1e-5)
 
     def test_legacy_checkpoint_uses_plain_rgb(self):
+        self.cfg["model"]["use_prev_action"] = True
         del self.cfg["model"]["pretrained"]
         path = self.root / "old.pt"
         torch.save({"model": ActionNet(self.cfg).state_dict(), "config": self.cfg}, path)
@@ -498,6 +670,14 @@ class ModelTests(unittest.TestCase):
         for model in (predictor.model, diag.model):
             self.assertIsNone(model.normalization)
             torch.testing.assert_close(model.preprocess(rgb), rgb.float() / 255)
+        session = self._recording("legacy", 4)
+        old = diag.inspect_frame(session, 3)
+        self.assertEqual(diag._context(3)[2].shape, (1, 3, 11))
+        for i in range(3):
+            result = predictor.predict(np.zeros((64, 96, 3), dtype=np.uint8))
+        self.assertEqual(len(predictor.action_history), 3)
+        self.assertEqual(set(result), {"keys", "mouse_buttons", "mouse_dx", "mouse_dy"})
+        self.assertIn("attention_summary", old)
 
     def test_colab_pack_and_notebook(self):
         from scripts.pack_for_colab import ROOT, pack

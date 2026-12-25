@@ -1,4 +1,4 @@
-"""A per-frame ResNet-18, causal action-conditioned GRU and two chunk heads."""
+"""A per-frame ResNet-18, visual GRU and two chunk heads. Legacy policies use feedback."""
 
 import torch
 from torch import nn
@@ -82,11 +82,20 @@ class ActionNet(nn.Module):
         return self.decode(features.reshape(batch, steps, -1), prev_actions)
 
 
-def bc_loss(logits, mouse_logits, buttons, mouse_dx, mouse_dy, weight):
-    """BCE averaged over buttons + CE averaged over axes, weighted per target frame."""
-    discrete = F.binary_cross_entropy_with_logits(logits, buttons, reduction="none").mean(-1)
+def bc_loss(logits, mouse_logits, buttons, mouse_dx, mouse_dy, weight, *,
+            pos_weight=None, onset_weight=1.0, prev_buttons=None, return_parts=False):
+    """Weight each changed bit, including t-1 → t. Never scale the mouse CE by button events."""
+    bce = F.binary_cross_entropy_with_logits(logits, buttons, pos_weight=pos_weight, reduction="none")
+    if onset_weight != 1:
+        first = buttons[:, :1] if prev_buttons is None else prev_buttons[:, None, :]
+        before = torch.cat((first, buttons[:, :-1]), dim=1)
+        bce = bce * (1 + (onset_weight - 1) * (buttons != before))
+    discrete = bce.mean(-1)
     target = torch.stack((mouse_dx, mouse_dy), dim=-1)
     motion = F.cross_entropy(mouse_logits.flatten(0, 2), target.flatten(), reduction="none")
-    per_frame = discrete + motion.reshape_as(target).mean(-1)
-    weights = weight.float().reshape(logits.size(0), -1).expand_as(per_frame)
-    return (per_frame * weights).sum() / weights.sum().clamp_min(1e-8)
+    weights = weight.float().reshape(logits.size(0), -1).expand_as(discrete)
+    mass = weights.sum().clamp_min(1e-8)
+    key_loss = (discrete * weights).sum() / mass
+    mouse_loss = (motion.reshape_as(target).mean(-1) * weights).sum() / mass
+    total = key_loss + mouse_loss
+    return (total, key_loss, mouse_loss) if return_parts else total

@@ -49,7 +49,7 @@ def _overlay(frame, activation, gradient):
 
 
 class SessionDiagnostics:
-    """Explain the highest current button logit, with recorded actions through t-1."""
+    """Explain the highest current button logit. Only legacy models receive recorded actions."""
 
     def __init__(self, checkpoint_path: str, config_path: str = "configs/default.yaml",
                  device: str = "auto"):
@@ -103,7 +103,7 @@ class SessionDiagnostics:
 
     def _context(self, index):
         """Read one extra action for the first input frame. Never cross an episode."""
-        start = max(0, index - self.seq_len)
+        start = max(0, index - self.seq_len + (not self.model.use_prev_action))
         records = []
         with (self._session / "actions.jsonl").open("rb") as stream:
             stream.seek(self._offsets[start])
@@ -117,6 +117,8 @@ class SessionDiagnostics:
         # At the start of an episode repeat its first image and use neutral feedback.
         indices = [a.frame_idx for a in records[-self.seq_len:]]
         indices = [indices[0]] * (self.seq_len - len(indices)) + indices
+        if not self.model.use_prev_action:
+            return records[-1], indices, None
         feedback = [action_feedback(a.keys + a.mouse_buttons, a.mouse_dx, a.mouse_dy, self.clip)
                     for a in records[:-1]]
         feedback = [[0.0] * ACTION_DIM] * (self.seq_len - len(feedback)) + feedback
